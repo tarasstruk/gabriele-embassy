@@ -19,7 +19,7 @@ TCP client → socket.read → INPUT signal → uart_tx_task → UART TX → typ
 typewriter pulse → PIO1 → SIGNAL → uart_tx_task → ECHO signal → socket.write (echo back)
 ```
 
-The TCP interface is a **raw byte passthrough** — the client sends the typewriter's native UART protocol bytes, not text. No character-to-instruction translation is performed on the TCP stream. The only text-level printing happens at connection startup, where `Machine::print()` outputs a greeting and IP address.
+The TCP interface is a **raw byte passthrough** — the client sends the typewriter's native UART protocol bytes, not text. No character-to-instruction translation is performed on the TCP stream. Printing a greeting and the IP address via `Machine::print()` at connection startup is currently commented out in `src/main.rs`.
 
 Start/stop sequences (`0xA1 0x00 0xA2 0x00` / `0xA3 0x00 0xA0 0x00`) bracket each TCP session, with UART RX feedback confirming machine readiness.
 
