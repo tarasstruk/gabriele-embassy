@@ -8,14 +8,15 @@ mod tasks;
 
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_rp::peripherals::{PIO0, PIO1, UART1};
+use embassy_rp::dma;
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, PIO0, PIO1, UART1};
 use embassy_rp::pio::Pio;
 use {defmt_rtt as _, panic_probe as _};
 
 use crate::feedback::{MachineFeedback, check_feedback};
 use crate::setup_pio_1::setup_pio_task_sm0;
 use crate::tasks::{cyw43_task, net_task, pio_task_sm0, uart_tx_task};
-use cyw43::JoinOptions;
+use cyw43::{A4, Aligned, JoinOptions};
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
 use embassy_net::StackResources;
 use embassy_net::tcp::TcpSocket;
@@ -23,7 +24,7 @@ use embassy_rp::clocks::RoscRng;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::uart::{Async, InterruptHandler as UARTInterruptHandler, Uart};
 use embassy_rp::{bind_interrupts, uart};
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::Write;
@@ -38,10 +39,10 @@ fn panic() -> ! {
     panic_probe::hard_fault();
 }
 
-static SIGNAL: Signal<ThreadModeRawMutex, ()> = Signal::new();
-static UART_READY: Signal<ThreadModeRawMutex, ()> = Signal::new();
-static INPUT: Signal<ThreadModeRawMutex, u8> = Signal::new();
-static ECHO: Signal<ThreadModeRawMutex, u8> = Signal::new();
+static SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static UART_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static INPUT: Signal<CriticalSectionRawMutex, u8> = Signal::new();
+static ECHO: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
 static START_SEQ: [u8; 4] = [0xA1, 0x00, 0xA2, 0x00];
 static STOP_SEQ: [u8; 4] = [0xA3, 0x00, 0xA0, 0x00];
@@ -50,6 +51,7 @@ bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO1>;
     PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
     UART1_IRQ  => UARTInterruptHandler<UART1>;
+    DMA_IRQ_0  => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>, dma::InterruptHandler<DMA_CH2>;
 });
 
 struct BytesSender;
@@ -98,9 +100,11 @@ async fn main(spawner: Spawner) {
 
     // WiFi
 
-    let fw = include_bytes!("../cyw43-firmware/43439A0.bin");
+    // cyw43 requires 4-byte aligned firmware and nvram blobs
+    static FW: &Aligned<A4, [u8]> = &Aligned(*include_bytes!("../cyw43-firmware/43439A0.bin"));
+    static NVRAM: &Aligned<A4, [u8]> =
+        &Aligned(*include_bytes!("../cyw43-firmware/nvram_rp2040.bin"));
     let clm = include_bytes!("../cyw43-firmware/43439A0_clm.bin");
-    // let nvram = include_bytes!("../cyw43-firmware/nvram_rp2040.bin");
 
     let pwr = Output::new(p.PIN_23, Level::Low);
     let cs = Output::new(p.PIN_25, Level::High);
@@ -113,16 +117,14 @@ async fn main(spawner: Spawner) {
         cs,
         p.PIN_24,
         p.PIN_29,
-        p.DMA_CH0,
+        dma::Channel::new(p.DMA_CH0, Irqs),
     );
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
-    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw).await;
+    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, FW, NVRAM).await;
 
-    // let _ = spawner.spawn(unwrap!(cyw43_task(runner)));
-
-    let _ = spawner.spawn(cyw43_task(runner));
+    spawner.spawn(unwrap!(cyw43_task(runner)));
 
     control.init(clm).await;
     control
@@ -144,7 +146,7 @@ async fn main(spawner: Spawner) {
         seed,
     );
 
-    let _ = spawner.spawn(net_task(runner));
+    spawner.spawn(unwrap!(net_task(runner)));
 
     let wifi_net: &str = str::from_utf8(include_bytes!("../wifi_net")).unwrap();
     let wifi_pass = include_bytes!("../wifi_pass");
@@ -165,10 +167,10 @@ async fn main(spawner: Spawner) {
     let connection_cfg = stack.config_v4();
 
     // Start PIO
-    let _ = spawner.spawn(pio_task_sm0(sm0));
+    spawner.spawn(unwrap!(pio_task_sm0(sm0)));
 
     // Start UART
-    let _ = spawner.spawn(uart_tx_task(uart_tx));
+    spawner.spawn(unwrap!(uart_tx_task(uart_tx)));
 
     let mut rx_buffer = [0; 1];
     let mut tx_buffer = [0; 1];

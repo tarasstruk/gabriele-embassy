@@ -2,7 +2,7 @@ use crate::{ECHO, INPUT, SIGNAL, UART_READY};
 use cyw43_pio::PioSpi;
 use defmt::info;
 use embassy_rp::gpio::Output;
-use embassy_rp::peripherals::{DMA_CH0, PIO0, PIO1};
+use embassy_rp::peripherals::{PIO0, PIO1};
 use embassy_rp::pio::StateMachine;
 use embassy_rp::uart::{Async, UartTx};
 
@@ -22,7 +22,7 @@ pub async fn pio_task_sm0(mut sm: StateMachine<'static, PIO1, 0>) -> ! {
 
 #[embassy_executor::task]
 pub async fn cyw43_task(
-    runner: cyw43::Runner<'static, Output<'static>, PioSpi<'static, PIO0, 0, DMA_CH0>>,
+    runner: cyw43::Runner<'static, cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>>,
 ) -> ! {
     runner.run().await
 }

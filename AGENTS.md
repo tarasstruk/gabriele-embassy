@@ -39,7 +39,7 @@ cargo run            # builds + flashes via probe-rs (see .cargo/config.toml if 
 ## Key Conventions
 
 - **No heap**: `#![no_std]` with `heapless` collections. All statics use `StaticCell` for one-time init.
-- **Async coordination**: `embassy_sync::Signal<ThreadModeRawMutex, T>` for inter-task communication (not channels/queues).
+- **Async coordination**: `embassy_sync::Signal<CriticalSectionRawMutex, T>` for inter-task communication (not channels/queues).
 - **Logging**: `defmt` + `defmt-rtt` (not `println!`). Use `info!`, `warn!`, `error!` macros.
 - **Pin assignments**: UART1 on pins 4/5, RTS on pin 7, PIO1 reads pins 3/4, WiFi on pins 23/24/25/29.
 - **Edition 2024** Rust with `embassy-executor` task spawning pattern.
