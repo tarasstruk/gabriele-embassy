@@ -178,7 +178,7 @@ async fn main(spawner: Spawner) {
     info!("UART is ready...");
 
     let db: &'static [Symbol] = &gabriele::wheels::standard::SYMBOLS;
-    let mut machine = Machine::new(BytesSender, db);
+    let mut machine = Machine::new(BytesSender);
 
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
@@ -213,13 +213,13 @@ async fn main(spawner: Spawner) {
 
         Timer::after(Duration::from_millis(100)).await;
         info!("Machine is ready...");
-        machine.print("Hallo Gabriele\n").await;
+        machine.print("Hallo Gabriele\n", db).await;
 
         if let Some(cfg) = connection_cfg.clone() {
             let ip = cfg.address.address();
             let mut buf: String<20> = String::new();
             core::fmt::Write::write_fmt(&mut buf, format_args!("{}\n", ip)).unwrap();
-            machine.print(buf.as_str()).await;
+            machine.print(buf.as_str(), db).await;
         }
 
         loop {
