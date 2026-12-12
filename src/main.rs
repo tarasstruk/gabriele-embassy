@@ -8,14 +8,15 @@ mod tasks;
 
 use defmt::*;
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_rp::dma;
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, PIO0, PIO1, UART1};
 use embassy_rp::pio::Pio;
 use {defmt_rtt as _, panic_probe as _};
 
 use crate::feedback::{MachineFeedback, check_feedback};
-use crate::setup_pio_1::setup_pio_task_sm0;
-use crate::tasks::{cyw43_task, net_task, pio_task_sm0, uart_tx_task};
+use crate::setup_pio_1::{setup_pio_task_sm0, setup_pio_task_sm1};
+use crate::tasks::{cyw43_task, net_task, pio_task_sm0, pio_task_sm1, uart_tx_task};
 use cyw43::{A4, Aligned, JoinOptions};
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
 use embassy_net::StackResources;
@@ -44,6 +45,8 @@ static SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static UART_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static INPUT: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 static ECHO: Signal<CriticalSectionRawMutex, u8> = Signal::new();
+// confirmation line stayed high for too long (typewriter gone): the TCP client gets disconnected
+static MACHINE_LOST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 static START_SEQ: [u8; 4] = [0xA1, 0x00, 0xA2, 0x00];
 static STOP_SEQ: [u8; 4] = [0xA3, 0x00, 0xA0, 0x00];
@@ -61,7 +64,7 @@ impl InstructionSender for BytesSender {
     async fn send(&self, instr: Instruction) {
         match instr {
             Instruction::SendBytes(word) => {
-                transmit_bytes(&word.to_be_bytes()).await;
+                let _ = transmit_bytes(&word.to_be_bytes()).await;
             }
             Instruction::Halt => {}
         }
@@ -94,10 +97,13 @@ async fn main(spawner: Spawner) {
     let Pio {
         mut common,
         mut sm0,
+        mut sm1,
         ..
     } = Pio::new(p.PIO1, Irqs);
 
     setup_pio_task_sm0(&mut common, &mut sm0);
+    setup_pio_task_sm1(&mut common, &mut sm1);
+    spawner.spawn(unwrap!(pio_task_sm1(sm1)));
 
     // WiFi
 
@@ -186,7 +192,7 @@ async fn main(spawner: Spawner) {
     #[allow(unused)] // used by the disabled greeting printing
     let mut machine = Machine::new(BytesSender);
 
-    loop {
+    'session: loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
         socket.set_timeout(Some(Duration::from_secs(120)));
 
@@ -207,7 +213,17 @@ async fn main(spawner: Spawner) {
 
         control.gpio_set(0, true).await;
 
-        transmit_bytes(&START_SEQ).await;
+        // drop leftovers of the previous session
+        MACHINE_LOST.reset();
+        SIGNAL.reset();
+        ECHO.reset();
+
+        if transmit_bytes(&START_SEQ).await.is_err() {
+            error!("Machine did not confirm the start sequence, reconnecting...");
+            socket.abort();
+            let _ = with_timeout(Duration::from_millis(100), socket.flush()).await;
+            continue;
+        }
 
         if let Ok(MachineFeedback::Started) = check_feedback(&mut uart_rx).await {
             info!("Machine acknowledged start sequence");
@@ -230,7 +246,14 @@ async fn main(spawner: Spawner) {
         // }
 
         loop {
-            let _n = match socket.read(&mut buf).await {
+            let read = match select(socket.read(&mut buf), MACHINE_LOST.wait()).await {
+                Either::First(read) => read,
+                Either::Second(()) => {
+                    disconnect(&mut socket).await;
+                    continue 'session;
+                }
+            };
+            let _n = match read {
                 Ok(0) => {
                     warn!("read EOF");
                     break;
@@ -248,7 +271,19 @@ async fn main(spawner: Spawner) {
             INPUT.signal(buf[0]);
 
             // wait for ECHO upt to 2 sec
-            if let Ok(echo) = with_timeout(Duration::from_secs(2), ECHO.wait()).await {
+            let echo = match select(
+                with_timeout(Duration::from_secs(2), ECHO.wait()),
+                MACHINE_LOST.wait(),
+            )
+            .await
+            {
+                Either::First(echo) => echo,
+                Either::Second(()) => {
+                    disconnect(&mut socket).await;
+                    continue 'session;
+                }
+            };
+            if let Ok(echo) = echo {
                 info!("echo: {:02x}", echo);
                 match socket.write_all(&[echo]).await {
                     Ok(()) => {
@@ -268,7 +303,10 @@ async fn main(spawner: Spawner) {
         } // end inner loop
 
         Timer::after(Duration::from_millis(500)).await;
-        transmit_bytes(&STOP_SEQ).await;
+        if transmit_bytes(&STOP_SEQ).await.is_err() {
+            error!("Machine did not confirm the stop sequence, reconnecting...");
+            continue;
+        }
 
         if let Ok(MachineFeedback::Stopped) = check_feedback(&mut uart_rx).await {
             info!("Machine acknowledged stop sequence");
@@ -280,14 +318,27 @@ async fn main(spawner: Spawner) {
     }
 }
 
-async fn transmit_bytes(seq: &[u8]) {
+// the typewriter is gone, drop the TCP client without the stop sequence
+async fn disconnect(socket: &mut TcpSocket<'_>) {
+    warn!("typewriter lost, disconnecting the TCP client...");
+    socket.abort();
+    let _ = with_timeout(Duration::from_millis(100), socket.flush()).await;
+}
+
+// sends the bytes one by one, waiting for the typewriter to confirm each of them;
+// `uart_tx_task` gives up on a byte after 2 s, so 3 s here means "no confirmation"
+async fn transmit_bytes(seq: &[u8]) -> Result<(), ()> {
     for (i, b) in seq.iter().enumerate() {
         info!("sending byte {:02x} number {}", b, i);
         INPUT.signal(*b);
-        let echo = ECHO.wait().await;
+        let Ok(echo) = with_timeout(Duration::from_secs(3), ECHO.wait()).await else {
+            warn!("no echo for byte {:02x} number {}", b, i);
+            return Err(());
+        };
         info!("echo {:02x} received", echo);
         let delay = if (i + 1).is_multiple_of(2) { 50 } else { 20 };
         info!("delay {}", delay);
         Timer::after(Duration::from_millis(delay)).await;
     }
+    Ok(())
 }
