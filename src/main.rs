@@ -187,10 +187,9 @@ async fn main(spawner: Spawner) {
     let _ = UART_READY.wait().await;
     info!("UART is ready...");
 
-    #[allow(unused)] // used by the disabled greeting printing
     let db: &'static [Symbol] = &gabriele::wheels::standard::SYMBOLS;
     #[allow(unused)] // used by the disabled greeting printing
-    let mut machine = Machine::new(BytesSender);
+    let mut machine = Machine::new(BytesSender, db);
 
     'session: loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
@@ -236,13 +235,13 @@ async fn main(spawner: Spawner) {
         Timer::after(Duration::from_millis(100)).await;
         info!("Machine is ready...");
         // greeting and IP address printing is disabled for now
-        // machine.print("Hallo Gabriele\n", db).await;
+        // machine.print("Hallo Gabriele\n").await;
         //
         // if let Some(cfg) = connection_cfg.clone() {
         //     let ip = cfg.address.address();
         //     let mut buf: String<20> = String::new();
         //     core::fmt::Write::write_fmt(&mut buf, format_args!("{}\n", ip)).unwrap();
-        //     machine.print(buf.as_str(), db).await;
+        //     machine.print(buf.as_str()).await;
         // }
 
         loop {
